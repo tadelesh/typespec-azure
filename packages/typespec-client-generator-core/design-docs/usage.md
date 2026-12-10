@@ -36,6 +36,7 @@ TCGC currently stores all usage information on `SdkModelType`, `SdkEnumType`, `S
 
 ## Design Goals
 
+- **Non-breaking additive rollout**: Introduce a new `usageInfo: SdkUsage` property (and `getUsageInfo()` helper) alongside the existing `usage: UsageFlags` property (and `getUsage()` helper), keeping the legacy `usage` bitmask populated and marked `@deprecated` so existing emitters continue working without a breaking change.
 - **Orthogonal layers**: Separate native direction (Layer 1), client-specific input/output roles (Layer 2), wire serialization formats, and special non-directional classifications into independent, non-overlapping dimensions.
 - **Strict Layer 1 / Layer 2 invariant**: Layer 1 direction (`Input` / `Output`) always reflects the presence of any corresponding Layer 2 role. Emitters asking coarse questions ("needs serializer?" / "is a response type?") never break when TCGC adds a new Layer 2 role.
 - **Symmetric specialization**: Both `Input` and `Output` have explicit `Normal` vs specialized roles so emitters can distinguish "normal input" from "merge-patch only" or "spread only", just as they distinguish "normal output" from "LRO initial only" or "exception only".
@@ -126,7 +127,7 @@ export enum SpecialUsageFlags {
 }
 
 /**
- * Structured multi-layer usage metadata attached to `SdkModelType`, `SdkEnumType`, `SdkUnionType`, and `SdkNullableType`.
+ * Structured multi-layer usage metadata attached to `SdkModelType`, `SdkEnumType`, `SdkUnionType`, and `SdkNullableType` via `usageInfo`.
  */
 export interface SdkUsage {
   /** Layer 1: Coarse native direction. Always kept in sync with `input` and `output`. */
@@ -140,6 +141,32 @@ export interface SdkUsage {
   /** Non-directional special classifications. */
   special: SpecialUsageFlags;
 }
+```
+
+### Property Placement and Deprecation on SDK Types
+
+On `SdkModelType`, `SdkEnumType`, `SdkUnionType`, and `SdkNullableType`, TCGC adds `usageInfo` and deprecates `usage`:
+
+```ts
+export interface SdkModelType extends SdkTypeBase {
+  // ...
+  /**
+   * @deprecated Use `usageInfo` instead. Kept synchronized with `usageInfo` for backward compatibility.
+   */
+  usage: UsageFlags;
+  /** Structured multi-layer usage information for the type. */
+  usageInfo: SdkUsage;
+  // ...
+}
+```
+
+Similarly, in `decorators.ts`, `getUsage()` remains unchanged and is marked `@deprecated`, while a new `getUsageInfo()` returns `SdkUsage`:
+
+```ts
+/** @deprecated Use `getUsageInfo` instead. */
+export function getUsage(context: TCGCContext, entity: Model | Enum | Union): UsageFlags;
+
+export function getUsageInfo(context: TCGCContext, entity: Model | Enum | Union): SdkUsage;
 ```
 
 ### Core Invariants
@@ -243,7 +270,7 @@ export function isExternalOnlyUsage(usage: SdkUsage): boolean {
 
 ### 4. `SpecialUsageFlags` vs Dedicated Type Properties
 
-- **Keep `SpecialUsageFlags` in `SdkUsage` (Recommended)**: `filterOutTypes()` in `src/types.ts` uses `type.usage` as the single inclusion gate for `sdkPackage.models`, `sdkPackage.enums`, and `sdkPackage.unions`. Keeping `ApiVersionEnum` and `External` in `usage.special` preserves uniform inclusion filtering (`hasUsage(type.usage)`) and keeps `getUsage()` comprehensive for enums and externally-referenced graphs.
+- **Keep `SpecialUsageFlags` in `SdkUsage` (Recommended)**: `filterOutTypes()` in `src/types.ts` uses `type.usageInfo` as the single inclusion gate for `sdkPackage.models`, `sdkPackage.enums`, and `sdkPackage.unions`. Keeping `ApiVersionEnum` and `External` in `usageInfo.special` preserves uniform inclusion filtering (`hasUsage(type.usageInfo)`) and keeps `getUsageInfo()` comprehensive for enums and externally-referenced graphs.
 - **Promote to dedicated properties (`SdkEnumType.isApiVersionEnum`, `SdkTypeBase.isExternalReference`)**: Prevents `ApiVersionEnum` from being syntactically representable on `SdkModelType`, but splits package-inclusion checks across multiple properties and complicates `updateUsageOrAccess()` propagation for `External`.
 
 ### 5. Single Bit-Partitioned Integer (Rejected)
@@ -252,9 +279,9 @@ Packing Layer 1, Layer 2, and format bits into disjoint ranges of one 32-bit int
 
 ## Propagation, Filtering, and Internal Semantics
 
-### Additive Merging
+### Additive Merging and Legacy Synchronization
 
-TCGC's internal `updateUsageOrAccess` should accept a partial usage patch (`Partial<Omit<SdkUsage, "direction">>`) instead of a single `UsageFlags` number:
+`usageInfo` is the single source of truth inside TCGC. TCGC's internal `updateUsageOrAccess` accepts a partial usage patch (`Partial<Omit<SdkUsage, "direction">>`) instead of a single `UsageFlags` number, updates `type.usageInfo`, and immediately synchronizes the deprecated `type.usage` bitmask via `toLegacyUsageFlags()` so both properties stay consistent at all times without duplicating propagation logic:
 
 ```ts
 export interface SdkUsagePatch {
@@ -264,21 +291,26 @@ export interface SdkUsagePatch {
   special?: SpecialUsageFlags;
 }
 
-function mergeUsage(target: SdkUsage, patch: SdkUsagePatch): void {
+function mergeUsage(
+  target: SdkModelType | SdkEnumType | SdkUnionType | SdkNullableType,
+  patch: SdkUsagePatch,
+): void {
   if (patch.input) {
-    target.input |= patch.input;
-    target.direction |= UsageDirectionFlags.Input;
+    target.usageInfo.input |= patch.input;
+    target.usageInfo.direction |= UsageDirectionFlags.Input;
   }
   if (patch.output) {
-    target.output |= patch.output;
-    target.direction |= UsageDirectionFlags.Output;
+    target.usageInfo.output |= patch.output;
+    target.usageInfo.direction |= UsageDirectionFlags.Output;
   }
   if (patch.format) {
-    target.format |= patch.format;
+    target.usageInfo.format |= patch.format;
   }
   if (patch.special) {
-    target.special |= patch.special;
+    target.usageInfo.special |= patch.special;
   }
+  // Keep deprecated `usage` synchronized from the single source of truth.
+  target.usage = toLegacyUsageFlags(target.usageInfo);
 }
 ```
 
@@ -304,13 +336,13 @@ The existing external-type boundary in `updateUsageOrAccess` remains unchanged: 
 
 ### Internal TCGC Fixes Enabled by Layering
 
-- **`cleanupDiscriminatorForUnusedBase()`**: Replace `(subtype.usage & (UsageFlags.Input | UsageFlags.Output)) !== 0` with `subtype.usage.direction !== UsageDirectionFlags.None`. Discriminated subtypes used only in `Exception` or `Lro*` responses are no longer erroneously pruned.
-- **`updateSpreadModelUsageAndAccess()`**: Check `isOnlyInputUsage(sdkType.usage, InputUsageFlags.Spread)` to mark spread-only models `internal`.
-- **`conflicting-multipart-model-usage` diagnostic**: Check `(sdkType.usage.format & SerializationFormatFlags.MultipartFormData) !== 0` against `(sdkType.usage.format & (SerializationFormatFlags.Json | SerializationFormatFlags.Xml)) !== 0`, keeping format conflict validation strictly within `SerializationFormatFlags`.
+- **`cleanupDiscriminatorForUnusedBase()`**: Replace `(subtype.usage & (UsageFlags.Input | UsageFlags.Output)) !== 0` with `subtype.usageInfo.direction !== UsageDirectionFlags.None`. Discriminated subtypes used only in `Exception` or `Lro*` responses are no longer erroneously pruned.
+- **`updateSpreadModelUsageAndAccess()`**: Check `isOnlyInputUsage(sdkType.usageInfo, InputUsageFlags.Spread)` to mark spread-only models `internal`.
+- **`conflicting-multipart-model-usage` diagnostic**: Check `(sdkType.usageInfo.format & SerializationFormatFlags.MultipartFormData) !== 0` against `(sdkType.usageInfo.format & (SerializationFormatFlags.Json | SerializationFormatFlags.Xml)) !== 0`, keeping format conflict validation strictly within `SerializationFormatFlags`.
 - **`getAllModels()` / `getAllReferencedTypes()`**: Update `filterOutTypes()` so:
-  - `{ input: true, output: true }` (default) includes any type where `hasUsage(sdkType.usage)` is true (preserving `ApiVersionEnum`, `External`, and format-only `@usage(Usage.json)` orphans).
-  - `{ input: true, output: false }` matches `isInputUsage(sdkType.usage)`.
-  - `{ input: false, output: true }` matches `isOutputUsage(sdkType.usage)` (fixing the gap where `Exception` and `Lro*` models were previously omitted).
+  - `{ input: true, output: true }` (default) includes any type where `hasUsage(sdkType.usageInfo)` is true (preserving `ApiVersionEnum`, `External`, and format-only `@usage(Usage.json)` orphans).
+  - `{ input: true, output: false }` matches `isInputUsage(sdkType.usageInfo)`.
+  - `{ input: false, output: true }` matches `isOutputUsage(sdkType.usageInfo)` (fixing the gap where `Exception` and `Lro*` models were previously omitted).
   - `UsageFilteringOptions` can later accept optional Layer 2 filters (for example `inputUsage?: InputUsageFlags`, `outputUsage?: OutputUsageFlags`) without breaking existing callers.
 
 ### TypeSpec `@usage` Decorator Compatibility
@@ -346,7 +378,7 @@ if ((model.usage & responseUsageFlags) === 0) {
 **After**:
 
 ```ts
-if (!isOutputUsage(model.usage)) {
+if (!isOutputUsage(model.usageInfo)) {
   // not a response model (automatically stays accurate as new OutputUsageFlags are added)
 }
 ```
@@ -364,8 +396,8 @@ const isLroInitialOnly =
 **After**:
 
 ```ts
-const isLroInitialOnly = isOnlyOutputUsage(model.usage, OutputUsageFlags.LroInitial);
-const isNormalOutput = (model.usage.output & OutputUsageFlags.Normal) !== 0;
+const isLroInitialOnly = isOnlyOutputUsage(model.usageInfo, OutputUsageFlags.LroInitial);
+const isNormalOutput = (model.usageInfo.output & OutputUsageFlags.Normal) !== 0;
 ```
 
 ### 3. Skipping Spread-Only and External-Only Models (`typespec-go`)
@@ -389,11 +421,11 @@ const isExternalOnly =
 **After**:
 
 ```ts
-if (isOnlyInputUsage(modelType.usage, tcgc.InputUsageFlags.Spread)) {
+if (isOnlyInputUsage(modelType.usageInfo, tcgc.InputUsageFlags.Spread)) {
   continue;
 }
 
-const isExternalOnly = isExternalOnlyUsage(type.usage);
+const isExternalOnly = isExternalOnlyUsage(type.usageInfo);
 ```
 
 ### 4. Distinguishing Merge-Patch-Only vs Regular + Merge-Patch Models
@@ -403,29 +435,27 @@ const isExternalOnly = isExternalOnlyUsage(type.usage);
 **After**:
 
 ```ts
-const isMergePatchOnly = isOnlyInputUsage(model.usage, InputUsageFlags.JsonMergePatch);
-const isUsedInMergePatch = (model.usage.input & InputUsageFlags.JsonMergePatch) !== 0;
-const isUsedAsRegularInput = (model.usage.input & InputUsageFlags.Normal) !== 0;
+const isMergePatchOnly = isOnlyInputUsage(model.usageInfo, InputUsageFlags.JsonMergePatch);
+const isUsedInMergePatch = (model.usageInfo.input & InputUsageFlags.JsonMergePatch) !== 0;
+const isUsedAsRegularInput = (model.usageInfo.input & InputUsageFlags.Normal) !== 0;
 ```
 
-## Breaking Change and Migration Plan
+## Compatibility and Deprecation Plan
 
-Changing `usage` on `SdkModelType`, `SdkEnumType`, `SdkUnionType`, `SdkNullableType`, and the return type of `getUsage()` from `UsageFlags` (`number`) to `SdkUsage` is a breaking change for all TCGC consumers (C#, Python, Java, TypeScript, Go, and third-party emitters).
+Introducing `usageInfo: SdkUsage` as a new property alongside the existing `usage: UsageFlags` property makes this change **fully backward-compatible** for all TCGC consumers (C#, Python, Java, TypeScript, Go, and third-party emitters).
 
-### Rollout Strategy Comparison
+### Backward-Compatibility Guarantees
 
-| Strategy                                                                                  | Pros                                                                                                                                                                                                                | Cons                                                                                                                                                      |
-| ----------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| **Option A: Coordinated breaking release + `toLegacyUsageFlags()` adapter (Recommended)** | Keeps the canonical property name `usage`; single migration per emitter; emitters can adopt the new TCGC release immediately by calling `toLegacyUsageFlags(type.usage)` and then replace call sites incrementally. | Requires coordinated emitter updates on the breaking TCGC release (standard for TCGC 0.x breaking changes).                                               |
-| **Option B: Additive dual-field rollout (`usage` + `usageInfo`)**                         | Non-breaking initially; emitters can migrate at their own pace across releases.                                                                                                                                     | Permanently burdens the API with a secondary name (`usageInfo` / `usageDetails`) or requires a second breaking change later to rename it back to `usage`. |
+- `SdkModelType.usage`, `SdkEnumType.usage`, `SdkUnionType.usage`, `SdkNullableType.usage`, `UsageFlags`, and `getUsage()` remain present, functional, and marked `@deprecated` with JSDoc pointing to `usageInfo` and `getUsageInfo()`.
+- Existing emitters do not need coordinated changes to adopt the TCGC release that introduces `usageInfo`. Each emitter can migrate incrementally from `usage` to `usageInfo` on its own schedule.
+- Legacy `UsageFlags` is frozen: future Layer 2 roles (for example `PagedEnvelope` or `SseEvent`) and new wire formats are added only to `SdkUsage` enums, not backported into the deprecated `UsageFlags` bitmask.
 
-### Temporary Compatibility Adapter (Option A)
+### Deriving Legacy `usage` from `usageInfo`
 
-To make emitter adoption low-risk during the breaking TCGC release, TCGC can export a deprecated `toLegacyUsageFlags(usage: SdkUsage): UsageFlags` helper for one or two release cycles:
+TCGC uses one deterministic internal mapper (`toLegacyUsageFlags`) to keep `type.usage` synchronized with `type.usageInfo`, matching the exact semantics of the legacy flat bitmask:
 
 ```ts
-/** @deprecated Use layered `SdkUsage` fields directly. */
-export function toLegacyUsageFlags(usage: SdkUsage): UsageFlags {
+function toLegacyUsageFlags(usage: SdkUsage): UsageFlags {
   let flags = UsageFlags.None;
   if ((usage.input & (InputUsageFlags.Normal | InputUsageFlags.JsonMergePatch)) !== 0) {
     flags |= UsageFlags.Input;
@@ -470,17 +500,17 @@ export function toLegacyUsageFlags(usage: SdkUsage): UsageFlags {
 }
 ```
 
-### Implementation Phases
+### Deprecation Timeline and Implementation Phases
 
-1. **Design review**: Align TCGC and first-party emitter owners (C#, Python, Java, TypeScript, Go) on the `SdkUsage` shape, `Spread` Layer 1 semantics, and rollout option.
-2. **TCGC implementation**: Add the layered enums, `SdkUsage`, helper functions, and deprecated `toLegacyUsageFlags()`; update `updateUsageOrAccess()`, `updateTypesFromOperation()`, `updateUsageOverride()`, `filterOutTypes()`, and unit tests (`test/types/usage-flags.test.ts`, `test/decorators/usage*.test.ts`, LRO/spread/multipart/external tests); update `website/src/content/docs/docs/libraries/typespec-client-generator-core/guideline.md`.
-3. **In-repo emitter migration**: Migrate `@azure-tools/typespec-ts` and `@azure-tools/typespec-go` in the same or follow-up PRs, eliminating manual composite masks like `responseUsageFlags`.
-4. **External emitter migration and cleanup**: Migrate C#, Python, and Java emitters off `toLegacyUsageFlags()`, then remove the deprecated `UsageFlags` enum and `toLegacyUsageFlags()` in a subsequent release.
+1. **Design review**: Align TCGC and first-party emitter owners (C#, Python, Java, TypeScript, Go) on the `usageInfo` property name, `SdkUsage` shape, and `Spread` Layer 1 semantics.
+2. **Additive TCGC release**: Add the layered enums, `SdkUsage`, `usageInfo`, `getUsageInfo()`, and usage helper functions; mark `usage`, `UsageFlags`, and `getUsage()` as `@deprecated`; keep `usage` synchronized from `usageInfo` via `toLegacyUsageFlags()`; update internal TCGC checks and tests; update `website/src/content/docs/docs/libraries/typespec-client-generator-core/guideline.md`.
+3. **Incremental emitter migration**: Migrate first-party emitters (`typespec-ts`, `typespec-go`, C#, Python, Java) from `usage` to `usageInfo` independently, removing manual composite masks such as `responseUsageFlags`.
+4. **Future cleanup**: Remove the deprecated `usage` property, `UsageFlags` enum, and `getUsage()` helper only after first-party emitters have migrated and at least two minor releases have shipped with deprecation notices.
 
 ## Open Questions
 
-1. **Should `InputUsageFlags.Spread` set Layer 1 `UsageDirectionFlags.Input`?** Setting `direction |= Input` keeps the Layer 1/Layer 2 invariant universal and symmetric with `OutputUsageFlags.LroInitial` setting `Output`. The trade-off is that emitters using `isInputUsage(usage)` without filtering `Spread` will now see spread-only models unless they check `usage.input & ~InputUsageFlags.Spread` or `access`.
-2. **Should `UsageDirectionFlags` be stored as `usage.direction` or derived via helpers?** Keeping `usage.direction` explicitly makes Layer 1 visible in serialized JSON and convenient for round-trip checks, while omitting it eliminates any derived field.
-3. **Should `ApiVersionEnum` remain in `SpecialUsageFlags` or move to `SdkEnumType.isApiVersionEnum`?** Keeping it in `SpecialUsageFlags` keeps `hasUsage()` uniform for `sdkPackage.enums` filtering, whereas a dedicated boolean avoids exposing an enum-only flag on models and unions.
-4. **Do emitters need per-direction wire formats (`inputFormat` / `outputFormat`) now?** If any language emitter needs to skip generating an XML serializer when a model is JSON-only on input and XML-only on output, `format` could be split per direction before the breaking release.
-5. **Rollout preference (Option A vs Option B)**: Confirm whether first-party emitters prefer a coordinated breaking release on `usage` with `toLegacyUsageFlags()` (Option A) or an additive dual-field deprecation cycle (Option B).
+1. **New property name**: Is `usageInfo` the preferred property name (matching TCGC's `licenseInfo` and `pollingInfo` conventions), or is another name such as `usageDetails` preferred?
+2. **Should `InputUsageFlags.Spread` set Layer 1 `UsageDirectionFlags.Input`?** Setting `direction |= Input` keeps the Layer 1/Layer 2 invariant universal and symmetric with `OutputUsageFlags.LroInitial` setting `Output`. The trade-off is that emitters using `isInputUsage(usageInfo)` without filtering `Spread` will see spread-only models unless they check `usageInfo.input & ~InputUsageFlags.Spread` or `access`.
+3. **Should `UsageDirectionFlags` be stored as `usageInfo.direction` or derived via helpers?** Keeping `usageInfo.direction` explicitly makes Layer 1 visible in serialized JSON and convenient for round-trip checks, while omitting it eliminates any derived field.
+4. **Should `ApiVersionEnum` remain in `SpecialUsageFlags` or move to `SdkEnumType.isApiVersionEnum`?** Keeping it in `SpecialUsageFlags` keeps `hasUsage()` uniform for `sdkPackage.enums` filtering, whereas a dedicated boolean avoids exposing an enum-only flag on models and unions.
+5. **Do emitters need per-direction wire formats (`inputFormat` / `outputFormat`) now?** If any language emitter needs to skip generating an XML serializer when a model is JSON-only on input and XML-only on output, `format` could be split per direction before introducing `usageInfo`.
