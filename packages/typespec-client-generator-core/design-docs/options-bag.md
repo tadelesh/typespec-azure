@@ -168,7 +168,7 @@ op search(
 
 `@optionsBag` applies exclusively to **operation** options bags so that decorating a `Namespace` or `Interface` never creates ambiguity between cascading operation defaults and renaming the client constructor's own options bag.
 
-Client initialization options bags are owned by `@clientInitialization` and represented by `SdkClientInitializationType`. To let authors rename a client options bag without defining a dummy `parameters` model, `ClientInitializationOptions` can add an optional `name?: string` property:
+Client initialization options bags are owned by `@clientInitialization` and represented by `SdkClientInitializationType`. To rename a client options bag without defining a dummy `parameters` model, `ClientInitializationOptions` adds an optional `name?: string` property:
 
 ```typespec
 model ClientInitializationOptions extends DecoratorOptions {
@@ -277,7 +277,7 @@ interface SdkServiceMethodBase<
 }
 ```
 
-### Why `method.parameters` and `sdkPackage.models` Stay Unchanged
+### Relationship to `method.parameters` and `sdkPackage.models`
 
 - For `Namespace`, `Interface`, and `Operation` targets, `method.parameters` continues to hold all flat non-client `SdkMethodParameter` entries, preserving 100% compatibility with `methodParameterSegments`, `pagingMetadata` (`continuationTokenParameterSegments`, `pageSizeParameterSegments`, `nextLinkReInjectedParametersSegments`), and `examples`.
 - For parameter-level `@optionsBag` (including with `@override`), `method.parameters` keeps the declared `SdkMethodParameter` (`options?: SearchOptions`) and `method.optionsBag.parameter` references that exact `SdkMethodParameter` object. Existing `findMappingWithPath` logic in `src/http.ts` already produces `[options, SearchOptions.filter]` segments with zero changes, while emitters recognize `method.optionsBag.parameter` as the options bag rather than a regular model argument.
@@ -427,14 +427,14 @@ TCGC should reuse existing diagnostics and linter rules where possible and add a
 | More than one parameter on the same operation has `@optionsBag` in the active scope | `invalid-options-bag` | `error` | Reject; an operation can have at most one options bag parameter per scope. |
 | Both operation-level `@optionsBag` (directly on the operation) and parameter-level `@optionsBag` are active in the same scope | `invalid-options-bag` | `error` | Reject ambiguous configuration; keep options bag metadata on either the operation or its parameter. |
 | Operation-level `@optionsBag` is applied to an `@override` replacement operation | `invalid-options-bag` | `warning` | Reported in `validateMethods` (parallel to `client-name-ineffective`); tell the author to target the original operation (parameter-level `@optionsBag` on the override's parameters is allowed). |
-| Explicit `optionsBag.name` (`!isGeneratedName`) collides with another explicit `optionsBag.name` or a model name in the same client/namespace | `duplicate-client-name` | `error` | Extend `validateNamesUnderNamespaces` in `src/context.ts` to validate explicit options bag names against model names and sibling explicit options bag names in the same namespace. |
+| Explicit `optionsBag.name` (`!isGeneratedName`) collides with another distinct explicit `optionsBag.name` or a model name in the same client/namespace | `duplicate-client-name` | `error` | Extend `validateNamesUnderNamespaces` in `src/context.ts` to validate explicit options bag names against model names and sibling explicit options bag names in the same namespace (operations sharing the same named `Model` via parameter-level `@optionsBag` are allowed). |
 | Unsupported emitter identifier in `options.scope` | `unsupported-scope` (linter rule) | `warning` | Covered automatically by `src/rules/unsupported-scope.ts` because the parameter is named `options` with an `ObjectValue` `scope` property. |
 
-For companion `ClientInitializationOptions.name`, empty/whitespace values report `invalid-options-bag` (or `empty-client-name` if generalized), and explicit client options bag names participate in the same `duplicate-client-name` collision check within the client's namespace.
+For `ClientInitializationOptions.name`, empty or whitespace-only values report `invalid-options-bag`, and explicit client options bag names participate in the same `duplicate-client-name` collision check within the client's namespace.
 
 ## TCGC Implementation Plan
 
-1. **TypeSpec declarations (`lib/decorators.tsp`):** Add `OptionsBagOptions extends DecoratorOptions` and `extern dec optionsBag(target: Namespace | Interface | Operation | ModelProperty, options?: valueof OptionsBagOptions)`. Optionally add `name?: string` to `ClientInitializationOptions`.
+1. **TypeSpec declarations (`lib/decorators.tsp`):** Add `OptionsBagOptions extends DecoratorOptions`, `extern dec optionsBag(target: Namespace | Interface | Operation | ModelProperty, options?: valueof OptionsBagOptions)`, and `name?: string` on `ClientInitializationOptions`.
 2. **Decorator storage & resolution (`src/decorators.ts`):** Add `optionsBagKey`, `$optionsBag` (validating `name` on containers, empty `name`, `enabled: false` + `name`, and `ModelProperty` constraints, then storing via `setScopedDecoratorData`), `getParameterOptionsBagOptions(context, param)`, and `getOptionsBagOptions(context, operation)` walking `operation -> operation.interface -> operation.namespace`.
 3. **IR types (`src/interfaces.ts`):** Add `SdkOptionsBag` (including optional `parameter?: SdkMethodParameter`) and `optionsBag?: SdkOptionsBag` on `SdkServiceMethodBase`.
 4. **Type pass (`src/types.ts`):** In `updateTypesFromOperation`, when processing `(overriddenClientMethod ?? operation).parameters`, detect a parameter with active `@optionsBag` and call `updateUsageOrAccess(context, UsageFlags.Input, sdkType, { skipFirst: true })` so nested property types receive input usage without adding a pure options bag wrapper model to `sdkPackage.models`.
@@ -442,45 +442,3 @@ For companion `ClientInitializationOptions.name`, empty/whitespace values report
 6. **Client initialization (`src/clients.ts`):** Update `createSdkClientInitializationType` to resolve `ClientInitializationOptions.name` and `getLibraryName`/`isExactClientName` on `initializationOptions.parameters`.
 7. **Validation & diagnostics (`src/lib.ts`, `src/diagnostics/invalid-options-bag.md`, `src/validations/methods.ts`, `src/context.ts`):** Register `invalid-options-bag`, warn on operation-level `@optionsBag` placed on `@override` targets, and extend `validateNamesUnderNamespaces` for explicit options bag name collisions.
 8. **Tests (`packages/typespec-client-generator-core/test/`):** Add focused tests for namespace/interface/operation cascading, `enabled: false` opt-out, parameter-level `@optionsBag` with `@override` (including `sdkPackage.models` exclusion, shared wire model retention, anonymous inline models, and `methodParameterSegments`), scope precedence and cross-level isolation, explicit naming and `exact()`, `@clientName` composition, all method kinds (basic/paging/LRO), `duplicate-client-name`, `unsupported-scope`, and invalid usage diagnostics.
-
-## Alternatives Considered
-
-### 1. Positional `(target, name?, scope?)` with `""` Sentinel (Original `#2370` Sketch)
-
-```typespec
-@@optionBag(MyNamespace, "", "java");
-@@optionBag(MyOperation, "", "rust");
-@@optionBag(MyOperation, "MyOperationOptions", "go");
-```
-
-**Why not chosen:** Passing `""` as a magic sentinel for "use default name" is error-prone and inconsistent with TCGC's `empty-client-name` rule. Making `name` optional while keeping `scope` positional creates ambiguity between a bag name and a language scope (for example, `@@optionBag(MyOp, "go")`). It also cannot cleanly express `enabled: false` or grow future settings without adding more positional parameters.
-
-### 2. Separate `options` and Trailing `scope` Arguments
-
-```typespec
-extern dec optionsBag(
-  target: Namespace | Interface | Operation,
-  options?: valueof OptionsBagOptions,
-  scope?: valueof DecoratorOptions | string
-);
-```
-
-**Why not chosen:** Enabling options bags for a namespace or operation with default naming would require an empty dummy object just to pass a scope (`@@optionsBag(MyNamespace, #{}, "java")`). Embedding `scope` inside `OptionsBagOptions extends DecoratorOptions` aligns with `#5254`, eliminates dummy `{}` placeholders, and prevents `conflicting-scope` errors.
-
-### 3. Using `@@optionsBag(MyNamespace, #{ name: "..." })` to Rename Client Options Bags
-
-**Why not chosen:** A `@service` namespace or `@client` interface is both a container of operations and a client definition. Using `@optionsBag` on a namespace to cascade operation-level `enabled` while using `name` on the same decorator and target to rename the client constructor's options bag conflates two distinct concepts. Keeping operation options bags on `@optionsBag` and client options bags on `@clientInitialization` keeps each decorator's target semantics unambiguous.
-
-### 4. Mutating Flat `method.parameters` into a Synthetic `SdkModelType` or Duplicating a `parameters` List
-
-**Why not chosen:** Mutating flat `method.parameters` for `Namespace`, `Interface`, or `Operation`-level `@optionsBag` would break Go, TypeScript, and Rust emitters that already partition `method.parameters` into required positional arguments and options bag fields alongside SDK-injected properties (`OperationOptions`, `updateIntervalInMs`, `ClientMethodOptions`), and would complicate `methodParameterSegments` and `pagingMetadata`. Similarly, duplicating a `parameters` array on `SdkOptionsBag` risks disagreeing with emitter-specific handling of synthetic `contentType`/`accept` headers and `clientDefaultValue` parameters. When authors need custom parameter grouping, parameter-level `@optionsBag` with `@override` links directly to the declared `SdkMethodParameter` without mutating flat methods.
-
-### 5. Overloading `@clientName` to Rename Options Bags
-
-**Why not chosen:** `@clientName` applied to an `Operation` already renames the client method itself, and an operation's options bag has no standalone TypeSpec declaration to decorate with `@clientName`.
-
-## Open Questions
-
-1. **Empty options bags for opt-in emitters (Java / C#):** When `@optionsBag` is applied at the `Namespace` level for Java or C#, should operations that have zero optional parameters still generate an empty options class (for forward compatibility, as Go and TypeScript do), or omit the options parameter?
-2. **Client options bag renaming timeline:** Should adding `ClientInitializationOptions.name?: string` ship in the same implementation PR as `@optionsBag`, or as a separate follow-up PR?
-3. **Shared options models across multiple operations:** When two operations use parameter-level `@optionsBag` referencing the same named model (for example `SharedSearchOptions`), should `duplicate-client-name` allow sharing the same model reference across operations so emitters can emit one shared options type?
