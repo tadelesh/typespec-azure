@@ -1,6 +1,6 @@
-# Operation Options Bag Configuration and Naming
+# Options Bag Configuration and Naming
 
-Tracks [Azure/typespec-azure#2370](https://github.com/Azure/typespec-azure/issues/2370): configuring operation options bag generation and customizing synthesized options bag names in TCGC.
+Tracks [Azure/typespec-azure#2370](https://github.com/Azure/typespec-azure/issues/2370): configuring operation options bag generation and unifying synthesized options bag naming metadata across operations and clients in TCGC.
 
 ## Background and Problem Statement
 
@@ -31,7 +31,8 @@ Because these options bag types are synthesized by emitters rather than declared
 ### Goals
 
 - Let spec authors opt in to or opt out of operation options bag generation at the `Namespace`, `Interface`, or `Operation` level, scoped to specific language emitters via `DecoratorOptions`.
-- Let spec authors override the synthesized options bag type name for a specific `Operation`, including `exact(...)` support to preserve exact casing.
+- Let spec authors override the synthesized options bag type name for a specific `Operation` (via `@optionsBag`) and for a client (via `@clientInitialization`), including `exact(...)` support to preserve exact casing.
+- Expose one unified `SdkOptionsBag` metadata interface in the TCGC type graph across both operations (`SdkServiceMethodBase.optionsBag`) and clients (`SdkClientInitializationType.optionsBag`), while keeping the TypeSpec decorators separate to avoid target ambiguity on `Namespace` and `Interface`.
 - Preserve `SdkServiceMethod.parameters` and `SdkHttpOperation` wire parameter mappings unchanged so existing emitters do not break or double-wrap options bags.
 - Reuse existing TCGC infrastructure (`DecoratorOptions`, `setScopedDecoratorData`, `getScopedDecoratorData`, `normalizeExactName`, `unsupported-scope`, and `duplicate-client-name`).
 
@@ -114,23 +115,23 @@ op listWidgets(@query filter?: string, @query top?: int32): Widget[];
 
 ## TCGC Type Graph Design
 
-### Interface Changes
+### Unified `SdkOptionsBag` Interface
 
-Add an optional `optionsBag` property to `SdkServiceMethodBase<TServiceOperation>` in `packages/typespec-client-generator-core/src/interfaces.ts`:
+Introduce one shared `SdkOptionsBag` interface in `packages/typespec-client-generator-core/src/interfaces.ts` and expose it as an optional `optionsBag` property on both `SdkServiceMethodBase<TServiceOperation>` and `SdkClientInitializationType`:
 
 ```ts
 /**
- * Customization metadata for an operation's emitter-synthesized options bag.
+ * Customization metadata for an emitter-synthesized options bag (operation-level or client-level).
  */
-export interface SdkMethodOptionsBag {
+export interface SdkOptionsBag {
   /**
-   * Whether the spec explicitly enabled (`true`) or disabled (`false`) options bag generation
-   * for this method.
+   * Whether the spec explicitly enabled (`true`) or disabled (`false`) options bag generation.
+   * For client-level options bags (`SdkClientInitializationType.optionsBag`), this is always `true`.
    */
   enabled: boolean;
 
   /**
-   * Explicit custom type name for the options bag, when provided via `@optionsBag`.
+   * Explicit custom type name for the options bag.
    * Undefined when the emitter should use its own default naming strategy.
    */
   name?: string;
@@ -153,11 +154,26 @@ interface SdkServiceMethodBase<
    * Operation options bag customization from `@optionsBag`.
    * Undefined when no `@optionsBag` decorator applies to this method (emitters use their default behavior).
    */
-  optionsBag?: SdkMethodOptionsBag;
+  optionsBag?: SdkOptionsBag;
+}
+
+export interface SdkClientInitializationType extends SdkTypeBase {
+  kind: "clientinitialization";
+  name: string;
+  /** Whether name is created by TCGC. */
+  isGeneratedName: boolean;
+  /** Whether name should be used exactly as-is, without casing transformations. */
+  isExactName: boolean;
+  /**
+   * Client options bag customization from `@clientInitialization` (`optionsName` or a named `parameters` model).
+   * Undefined when no explicit client options bag name customization applies (emitters use their default naming).
+   */
+  optionsBag?: SdkOptionsBag;
+  // ... existing properties ...
 }
 ```
 
-Placing `optionsBag` on `SdkServiceMethodBase` automatically covers all four method kinds: `SdkBasicServiceMethod`, `SdkPagingServiceMethod`, `SdkLroServiceMethod`, and `SdkLroPagingServiceMethod`.
+Placing `optionsBag` on `SdkServiceMethodBase` covers all four method kinds (`SdkBasicServiceMethod`, `SdkPagingServiceMethod`, `SdkLroServiceMethod`, and `SdkLroPagingServiceMethod`). Exposing the same `SdkOptionsBag` shape on `SdkClientInitializationType` lets emitters consume client-level and operation-level options bag naming overrides through one consistent helper while preserving existing `SdkClientInitializationType.name`, `isGeneratedName`, and `isExactName` fields for backward compatibility.
 
 ### Why Metadata-Only Instead of Mutating `method.parameters`
 
@@ -202,6 +218,23 @@ methods:
     optionsBag:
       enabled: false
       isExactName: false
+```
+
+When `@@clientInitialization(MyService, { optionsName: "CustomServiceOptions", scope: "go" })` customizes the client options bag name:
+
+```yaml
+clients:
+  - kind: client
+    name: MyServiceClient
+    clientInitialization:
+      kind: clientinitialization
+      name: CustomServiceOptions
+      isGeneratedName: false
+      isExactName: false
+      optionsBag:
+        enabled: true
+        name: CustomServiceOptions
+        isExactName: false
 ```
 
 ## Resolution Semantics and Edge Cases
@@ -255,8 +288,8 @@ If neither `enabled` nor `name` resolves for the active emitter scope, `SdkServi
 | --- | --- | --- | --- |
 | `invalid-options-bag` (`nameOnNonOperation`) | `warning` (or `error`, see Open Questions) | `name` is specified when `@optionsBag` targets a `Namespace` or `Interface` | Ignore `name`; still apply `enabled` |
 | `invalid-options-bag` (`nameWhenDisabled`) | `warning` | Both `enabled: false` and `name` are specified in the same `@optionsBag` call | Ignore `name`; apply `enabled: false` |
-| `invalid-options-bag` (`emptyName`) | `warning` | `name` is empty (`""`) or whitespace-only (including `exact("")`) | Ignore `name`; still apply `enabled` |
-| `duplicate-client-name` (existing) | `error` | An explicit `optionsBag.name` collides with another type (`SdkModelType`, `SdkEnumType`, `SdkUnionType`, `SdkClientType`) or another explicit `optionsBag.name` in the same namespace | Reported by extending TCGC's existing duplicate-name validation |
+| `invalid-options-bag` (`emptyName`) | `warning` | `name` in `@optionsBag` or `optionsName` in `@clientInitialization` is empty (`""`) or whitespace-only (including `exact("")`) | Ignore the empty name; still apply remaining settings |
+| `duplicate-client-name` (existing) | `error` | An explicit `optionsBag.name` (operation-level or client-level) collides with another type (`SdkModelType`, `SdkEnumType`, `SdkUnionType`, `SdkClientType`) or another explicit `optionsBag.name` in the same namespace | Reported by extending TCGC's existing duplicate-name validation |
 | `unsupported-scope` (existing linter rule) | `warning` | `options.scope` contains an unsupported language identifier | Handled automatically because the decorator parameter is named `options` and carries `scope` |
 
 ## Emitter Adoption Guide
@@ -272,22 +305,88 @@ When an emitter generates an operation options bag, the parameters placed in the
 | C# (`typespec-csharp`) | Existing default (positional optional parameters) | Generate convenience options bag (where supported) using C#'s default naming | Generate convenience options bag named `optionsBag.name` (applying PascalCase unless `isExactName` is `true`) | Generate flat parameters (overrides enclosing namespace/interface `@optionsBag`) |
 | Python (`typespec-python`) | Existing default (keyword-only args) | Ignored (Python uses native keyword arguments) | Ignored | Ignored |
 
-## Client-Level Options Bags (`SdkClientInitializationType`)
+## Client-Level Options Bags (`@clientInitialization` and `SdkClientInitializationType.optionsBag`)
 
-Client initialization options bags (such as `MyServiceClientOptions` or `MyServiceClientOptionalParams`) are distinct from operation options bags and are already represented in TCGC by `SdkClientInitializationType`, which has `name`, `isGeneratedName`, and `isExactName`.
+Client initialization options bags (such as `MyServiceClientOptions` or `MyServiceClientOptionalParams`) remain configured through `@clientInitialization` rather than `@optionsBag`, because a `Namespace` or `Interface` plays a dual role as both a client and a container of operations. Keeping the decorators separate avoids target ambiguity while unifying the TCGC type graph output via `SdkOptionsBag`.
 
-Two small gaps exist in TCGC today (`src/clients.ts`):
+### Proposed TypeSpec API Extension
 
-1. When `@clientInitialization({ parameters: MyParams })` is used, `createSdkClientInitializationType` reads `initializationOptions.parameters.name` directly instead of `getLibraryName(context, initializationOptions.parameters)` and never propagates `isExactName`, so `@clientName` on `MyParams` does not rename `SdkClientInitializationType`.
-2. When a client has no custom elevated parameters, authors cannot rename `SdkClientInitializationType.name` without defining a dummy empty `parameters` model.
+Extend `ClientInitializationOptions` in `lib/decorators.tsp` with an optional `optionsName` property:
 
-Because `@optionsBag` on a `Namespace` or `Interface` means "configure operation options bags for operations in this container", client options bag renaming should **not** be overloaded onto `@optionsBag`. Instead, it can be addressed as a clean companion enhancement on `@clientInitialization`:
+```typespec
+model ClientInitializationOptions extends DecoratorOptions {
+  parameters?: Model;
+  initializedBy?: EnumMember | Union;
 
-- Honor `@clientName` (and `exact(...)`) on `ClientInitializationOptions.parameters` in `createSdkClientInitializationType`.
-- Optionally add an `optionsName?: string` field on `ClientInitializationOptions` to rename `SdkClientInitializationType.name` directly without requiring a `parameters` model. Using `optionsName` (rather than `name`) avoids any ambiguity with `isClientInitializationOptionsBag` in `src/internal-utils.ts` for legacy raw parameter models that happen to define an ordinary client parameter named `name: string`.
-- Update emitters that currently ignore `client.clientInitialization.name` when `isGeneratedName === false` (for example, `typespec-go`'s `go.newClientOptions` and `typespec-ts`'s `${getClassicalClientName(client)}OptionalParams`) to honor `client.clientInitialization.name` when `isGeneratedName === false`.
+  /**
+   * Explicit type name for the client's synthesized options bag (for example `"CustomServiceOptions"`).
+   * Supports `exact("...")` to prevent emitter casing transformations.
+   * Takes precedence over the `parameters` model name when both are specified.
+   */
+  optionsName?: string;
+}
+```
+
+Using `optionsName` (rather than `name`) avoids ambiguity in `isClientInitializationOptionsBag` (`src/internal-utils.ts`) for legacy raw parameter models that happen to define an ordinary client parameter named `name: string`. `isClientInitializationOptionsBag` is updated to treat `optionsName` as an options-bag property alongside `parameters` and `initializedBy`.
+
+### Authoring Examples
+
+```typespec
+// 1. Rename a client's options bag without defining a custom parameters model.
+@@clientInitialization(MyService, {
+  optionsName: "CustomServiceOptions",
+  scope: "go",
+});
+
+// 2. Rename a client's options bag with exact casing preserved.
+@@clientInitialization(MyService, {
+  optionsName: exact("MyService_ClientOptions"),
+});
+
+// 3. Rename a client's options bag via @clientName on a custom parameters model.
+@clientName("CustomServiceOptions", "go")
+model MyInitParams {
+  blobName: string;
+}
+
+@@clientInitialization(MyService, {
+  parameters: MyInitParams,
+});
+```
+
+### Resolution Precedence and Backward Compatibility
+
+In `createSdkClientInitializationType` (`src/clients.ts`), TCGC resolves the client options bag name in the following order:
+
+1. `initializationOptions.optionsName` (normalized via `normalizeExactName`, ignoring empty or whitespace-only values with a warning).
+2. `initializationOptions.parameters`, using `getLibraryName(context, initializationOptions.parameters)` and `isExactClientName(context, initializationOptions.parameters)` when the model is named (fixing the current gap where `@clientName` and `exact(...)` on `parameters` are ignored).
+3. Default generated name `${client.name}Options`.
+
+When rule 1 or rule 2 supplies an explicit name:
+
+- `clientInitialization.name` is set to that name, `isGeneratedName` is `false`, and `isExactName` reflects `exact(...)`.
+- `clientInitialization.optionsBag` is set to `{ enabled: true, name, isExactName }`.
+- The explicit name participates in TCGC's `duplicate-client-name` validation alongside operation `optionsBag.name`.
+
+When rule 3 applies (no explicit customization):
+
+- `clientInitialization.name` remains `${client.name}Options`, `isGeneratedName` is `true`, `isExactName` is `false`.
+- `clientInitialization.optionsBag` is `undefined`, preserving existing `tcgc-output.yaml` snapshots and telling emitters to keep their default client options naming.
+
+### Emitter Adoption for Client Options Bags
+
+Emitters read `client.clientInitialization.optionsBag` with the same helper they use for `method.optionsBag`:
+
+- When `client.clientInitialization.optionsBag?.name` is set, use it (applying language casing unless `isExactName` is `true`).
+- When `client.clientInitialization.optionsBag` is `undefined`, keep the emitter's existing default (for example, `go.newClientOptions` in `typespec-go` or `${getClassicalClientName(client)}OptionalParams` in `typespec-ts`).
 
 ## Alternatives Considered
+
+### Consolidating Client-Level and Operation-Level Options Bags
+
+- **Unify the TCGC metadata type (`SdkOptionsBag`), keep decorators separate (`@optionsBag` + `@clientInitialization`) (Recommended)**: A `Namespace` or `Interface` represents both a client (owning a client options bag) and an operation container (cascading operation settings). Keeping `@optionsBag` for operations and `@clientInitialization` for clients eliminates target ambiguity and avoids non-client namespace edge cases, while sharing `SdkOptionsBag` gives emitters one uniform type-graph contract.
+- **Single `@optionsBag` decorator with a `kind?: "operation" | "client"` discriminator**: Removes ambiguity (`@@optionsBag(MyService, #{ kind: "client", name: "MyServiceOptions" })`), but mixes unrelated lifecycles and requires extra cross-field validation (`kind: "client"` is invalid on `Operation`, non-client grouping namespaces, and with `enabled: false`).
+- **Infer intent from properties on `Namespace` / `Interface` (`name` = client, `enabled` = operations)**: Avoids a discriminator, but creates subtle traps: setting `name` on a client namespace cannot safely default `enabled` to `true` for child operations, and applying `name` to a non-client grouping namespace fails unexpectedly.
 
 ### Decorator Naming
 
@@ -310,24 +409,19 @@ Because `@optionsBag` on a `Namespace` or `Interface` means "configure operation
 1. **Final decorator identifier**: Confirm whether the team prefers `@optionsBag` or `@optionBag` (matching Issue #2370's sketch).
 2. **Severity of `name` on `Namespace` / `Interface`**: Should passing `name` on a `Namespace` or `Interface` emit an `error` or a `warning`? A `warning` that ignores `name` matches TCGC's pattern for `empty-client-name` and `client-location-conflict`, while an `error` prevents silent misconfiguration earlier.
 3. **`enabled: false` on always-options-bag emitters (Go, TypeScript)**: Should Go and TypeScript silently treat `enabled: false` as a no-op, or should TCGC/emitters report a warning when a spec explicitly sets `enabled: false` for a language whose SDK guidelines forbid omitting operation options?
-4. **Scope of client options bag renaming**: Should the companion `ClientInitializationOptions` improvement (`@clientName` on `parameters` + optional `optionsName`) be implemented alongside #2370 or tracked in a separate follow-up issue?
 
 ## Implementation Plan
 
 ### Phase 1: TCGC Core
 
-1. Declare `OptionsBagConfig` and `extern dec optionsBag` in `lib/decorators.tsp` and regenerate extern signatures (`pnpm gen-extern-signature`).
-2. Implement `$optionsBag` and `getMethodOptionsBag` in `src/decorators.ts` using `setScopedDecoratorData` / `getScopedDecoratorData` and `normalizeExactName`.
-3. Add `SdkMethodOptionsBag` and `optionsBag?: SdkMethodOptionsBag` on `SdkServiceMethodBase` in `src/interfaces.ts`, and populate it in `getSdkBasicServiceMethod` (`src/methods.ts`).
-4. Add `invalid-options-bag` diagnostics (with diagnostic docs under `src/diagnostics/`) and extend `duplicate-client-name` validation in `src/context.ts` for explicit `optionsBag.name` collisions.
-5. Add unit tests covering decorator resolution, cascading, scope precedence, `exact(...)`, `@override`, LRO/paging, diagnostics, and `duplicate-client-name`, and update TCGC reference docs (`pnpm regen-docs` and `guideline.md`).
+1. Declare `OptionsBagConfig`, `extern dec optionsBag`, and `ClientInitializationOptions.optionsName?: string` in `lib/decorators.tsp`, and regenerate extern signatures (`pnpm gen-extern-signature`).
+2. Implement `$optionsBag` and `getMethodOptionsBag` in `src/decorators.ts` using `setScopedDecoratorData` / `getScopedDecoratorData` and `normalizeExactName`, and update `isClientInitializationOptionsBag` in `src/internal-utils.ts` for `optionsName`.
+3. Add the shared `SdkOptionsBag` interface in `src/interfaces.ts` and expose `optionsBag?: SdkOptionsBag` on both `SdkServiceMethodBase` and `SdkClientInitializationType`.
+4. Populate `method.optionsBag` in `getSdkBasicServiceMethod` (`src/methods.ts`) and populate `clientInitialization.optionsBag` (while honoring `optionsName`, `@clientName`, and `isExactName` on `parameters`) in `createSdkClientInitializationType` (`src/clients.ts`).
+5. Add `invalid-options-bag` diagnostics (with diagnostic docs under `src/diagnostics/`) and extend `duplicate-client-name` validation in `src/context.ts` for explicit operation-level and client-level `optionsBag.name` collisions.
+6. Add unit tests covering decorator resolution, cascading, scope precedence, `exact(...)`, `@override`, LRO/paging, `@clientInitialization` `optionsName` / `@clientName`, diagnostics, and `duplicate-client-name`, and update TCGC reference docs (`pnpm regen-docs` and `guideline.md`).
 
 ### Phase 2: Emitter Adoption
 
-1. Update `typespec-go` (`src/tcgcadapter/clients.ts`) and `typespec-ts` (`src/modular/helpers/operation-helpers.ts`) to honor `method.optionsBag?.name` and `isExactName`.
-2. Coordinate adoption in `typespec-rust`, `typespec-java`, and `typespec-csharp` for both `optionsBag.enabled` and `optionsBag.name`.
-
-### Phase 3: Client Options Bag Renaming (Optional Follow-Up)
-
-1. Honor `@clientName` / `isExactName` on `ClientInitializationOptions.parameters` and evaluate adding `optionsName?: string` on `ClientInitializationOptions`.
-2. Update emitters to honor `client.clientInitialization.name` when `isGeneratedName === false`.
+1. Update `typespec-go` (`src/tcgcadapter/clients.ts`) and `typespec-ts` (`src/modular/helpers/operation-helpers.ts`, `src/modular/build-client-context.ts`, `src/modular/build-classical-client.ts`) to consume `optionsBag?.name` and `isExactName` uniformly for both methods and clients.
+2. Coordinate adoption in `typespec-rust`, `typespec-java`, and `typespec-csharp` for operation `optionsBag.enabled` / `optionsBag.name` and client `clientInitialization.optionsBag`.
