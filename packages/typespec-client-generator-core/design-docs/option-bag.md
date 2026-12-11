@@ -1,47 +1,18 @@
 # Operation options bag configuration and naming
 
-Tracks [Azure/typespec-azure#2370](https://github.com/Azure/typespec-azure/issues/2370): configuring operation options bag generation and customizing synthesized options bag type names in `@azure-tools/typespec-client-generator-core` (TCGC).
+Tracks [Azure/typespec-azure#2370](https://github.com/Azure/typespec-azure/issues/2370): configuring operation options bag generation, renaming synthesized options bag types, and marking explicit `@override` options bag parameters in `@azure-tools/typespec-client-generator-core` (TCGC).
 
-## Background
+## Overview
 
-Client SDK emitters differ in how they translate spread or optional TypeSpec operation parameters into client method signatures:
+This design covers operation-level options bags across three scenarios:
 
-- **Always-options-bag languages (Go, TypeScript/JavaScript, Rust)**: Every client method receives a synthesized options bag type for optional parameters and transport/request options (for example, `PetStoreClientGetPetOptions` in Go, `GetPetOptionalParams` in TypeScript, and `PetStoreClientGetPetOptions` in Rust), even when the operation has zero optional parameters.
-- **Spread-by-default languages (Java, C#)**: Convenience methods follow TypeSpec parameter spreading directly and emit discrete parameters by default, unless an operation, interface, or namespace opts into an options bag.
-- **Keyword-argument languages (Python)**: Methods use keyword-only arguments (`**kwargs`) and do not synthesize per-operation options bag classes.
+1. **Renaming an emitter-synthesized options bag**: Customize the type name of an operation's generated options bag without renaming the operation itself.
+2. **Toggling options bag generation**: Enable or disable options bag generation at the `Namespace`, `Interface`, or `Operation` level for spread-by-default languages while preserving each emitter's default behavior when unset.
+3. **Marking an explicit `@override` options bag parameter**: Decorate a model-typed parameter on an `@override` operation so emitters treat it as the method's options bag instead of a regular parameter group or nested property.
 
-Today, spec authors hit three gaps:
+Client-level initialization options (`SdkClientInitializationType`) remain governed by `@clientInitialization`.
 
-1. **No way to rename an emitter-synthesized options bag**: Because the options bag type is synthesized by the emitter rather than declared as a TypeSpec `model`, authors cannot attach `@clientName` to it. Applying `@clientName` to the `Operation` renames the method itself (`SdkServiceMethod.name`), which breaks callers when only the options bag name needs to change (for example, to resolve a collision with a service model, shorten an unwieldy generated name, or maintain compatibility with a prior SDK release).
-2. **No way to toggle options bag generation for spread-by-default languages**: Authors cannot opt a namespace, interface, or operation into (or out of) options bag generation for languages like Java or C# without manually restructuring every operation via `@override`.
-3. **No way to mark an explicit `@override` model parameter as the method's options bag**: When an author uses `@override` to group parameters into a custom model (`op myOpOverride(@path id: string, options?: MyOperationOptions): void`), TCGC exposes `options` as an ordinary `SdkMethodParameter` with an `SdkModelType`. Emitters cannot tell whether `options` is a regular domain/parameter-group model or the method's explicit options bag.
-
-### Why existing decorators do not solve this
-
-- **`@clientName`**: Renames the decorated TypeSpec entity itself (`SdkServiceMethod.name` on an `Operation`). It cannot name a secondary synthesized type without overloading its 1-to-1 semantics or colliding with method renames in the same scope.
-- **`@override` alone**: Replaces `SdkServiceMethod.parameters` by wrapping parameters in a hand-authored customization model, which requires duplicating parameters when all the author wants is to rename or enable a synthesized options bag. Even when an author intentionally uses `@override` to define an explicit options bag model, emitters cannot recognize it as the options bag: Go (`packages/typespec-go/src/tcgcadapter/clients.ts`) treats it as a `paramGroup`, moves its optional properties into its own synthesized `optionalParamsGroup`, and discards the model name; TypeScript (`packages/typespec-ts/src/modular/helpers/operation-helpers.ts`) nests it as a property inside `<Method>OptionalParams` (`options?.options?.foo`) instead of using it as the options bag interface. `@override` alone also cannot rename options bags for operations that have no optional parameters.
-- **`@clientInitialization`**: Applies only to client-level initialization (`SdkClientInitializationType`, such as `<Client>Options`), not per-operation options bags.
-
-## Goals and non-goals
-
-### Goals
-
-- Allow renaming an operation's synthesized options bag per language or across languages without renaming the operation or duplicating parameters, including `exact(...)` support to suppress emitter casing transformations.
-- Allow enabling or disabling options bag generation at the `Namespace`, `Interface`, or `Operation` level using standard TCGC hierarchy precedence and language scopes.
-- Allow decorating an `@override` operation parameter (`ModelProperty`) with `@optionBag` to designate an explicit options bag model parameter so emitters treat it as the method's options bag rather than double-wrapping or discarding it.
-- Keep `enabled` and `name` orthogonal so renaming an options bag across languages does not force spread-by-default emitters to switch away from spread.
-- Preserve each emitter's default parameter-passing convention and default options bag naming strategy when no override applies.
-- Expose resolved metadata on `SdkServiceMethodBase` without mutating `SdkServiceMethod.parameters` or `methodParameterSegments`, and without injecting synthetic models into `SdkPackage.models`.
-- Reuse existing TCGC infrastructure (`setScopedDecoratorData`, `getScopedDecoratorData`, `DecoratorOptions`, `resolveScopeFromOptions`, `normalizeExactName`, `unsupported-scope`, and `validateClientNames`).
-
-### Non-goals
-
-- Changing client-level options bag naming (`SdkClientInitializationType.name`), which remains under `@clientInitialization`.
-- Replacing `@override` for arbitrary parameter restructuring, reordering, type replacement, or grouping required parameters into domain models; instead, `@optionBag` composes with `@override` to identify explicit options bag parameters.
-- Standardizing one cross-language default options bag name format (for example, TypeScript uses `*OptionalParams` while Go, Rust, Java, and C# use `*Options`).
-- Requiring Python or other keyword-argument languages to emit options bag classes.
-
-## TypeSpec decorator design
+## TypeSpec decorator
 
 Add `OptionBagOptions` and `@optionBag` in `Azure.ClientGenerator.Core` (`packages/typespec-client-generator-core/lib/decorators.tsp`):
 
@@ -87,13 +58,6 @@ extern dec optionBag(
   scope?: valueof string
 );
 ```
-
-### Design rationale
-
-- **Typed options object instead of positional string with `""` sentinel**: Issue #2370 sketched `@@optionBag(MyNamespace, "", "java")` because TypeSpec cannot omit a middle positional argument before `scope`. Using `options?: valueof OptionBagOptions` removes the error-prone `""` sentinel, supports explicit opt-out (`enabled: false`), enables zero-argument `@optionBag` on `@override` parameters, and allows future fields without breaking signatures.
-- **Single unified decorator for both implicit and explicit options bags**: Using `@optionBag` on `Operation | Interface | Namespace` configures emitter-synthesized options bags, while using `@optionBag` on an `@override` `ModelProperty` parameter designates an explicit options bag model. Both feed into the same `SdkServiceMethodBase.optionBag` contract.
-- **Orthogonal `enabled` and `name`**: On `Operation | Interface | Namespace`, `enabled` has no implicit default that changes depending on whether `name` is present. Passing `#{ name: "CustomOptions" }` without `enabled` renames the options bag for every emitter that generates one without accidentally flipping spread-by-default languages (Java, C#) into options bag mode. Passing `#{ enabled: true, name: "CustomOptions" }` enables and names the options bag in one declaration.
-- **Consistent with `DecoratorOptions` migration**: `OptionBagOptions extends DecoratorOptions` lets callers write `@optionBag(#{ scope: "java" })` on an `@override` parameter without needing a placeholder second argument, while still accepting the familiar trailing positional scope string (`@@optionBag(MyOperation, #{ name: "MyOperationOptions" }, "go")`). Both forms integrate directly with `resolveScopeFromOptions`, `setScopedDecoratorData`, `getScopedDecoratorData`, and the existing `unsupported-scope` linter rule.
 
 ### Usage examples
 
@@ -393,67 +357,3 @@ Emitters remain responsible for default options bag generation and default namin
   - **Explicit mode**: Emit `optionBag.parameter` as the method's options bag class (`optionBag.name`, preserving parameter order and optionality from `method.parameters`), without treating it as a wire-serialized model unless it also carries wire serialization usage (`Json`/`Xml`).
 - **C# (`typespec-csharp`)**: Follows the same contract as Java in both implicit mode (`enabled: true` emits a C# options class; `enabled: false` keeps flat parameters) and explicit mode (`optionBag.parameter` is emitted as the method's options class without JSON/XML serialization unless wire usage is also present). Because `csharp-model-suffix` skips models referenced by an `@optionBag` parameter and implicit options bags are not in `SdkPackage.models`, neither triggers `csharp-model-suffix`.
 - **Python (`@azure-tools/typespec-python`)**: Idiomatically uses keyword arguments (`**kwargs`) and ignores implicit `optionBag` settings by default. In explicit mode (when `@override` is scoped to Python or unscoped), Python can either expose the explicit options bag parameter from `method.parameters` or flatten it into keyword arguments per Python SDK guidelines, using `optionBag.parameter` to distinguish it from a wire body model.
-
-## Alternatives considered
-
-### 1. Positional string signature (`@@optionBag(target, name?, scope?)`)
-
-The initial sketch in #2370 proposed `@@optionBag(MyNamespace, "", "java")` and `@@optionBag(MyOperation, "MyOperationOptions", "go")`.
-
-- **Why rejected**: TypeSpec cannot omit a middle optional parameter when supplying `scope`, forcing `""` as a sentinel for "use default name". This conflicts with TCGC's convention that empty names are invalid, cannot express opt-out (`enabled: false`), cannot cleanly decorate an `@override` parameter with zero arguments, and cannot grow new fields without breaking changes.
-
-### 2. Two separate decorators (`@optionBag` + `@optionBagName`)
-
-Splitting toggling and naming into `@optionBag(target: Operation | Interface | Namespace | ModelProperty, flag?: boolean, scope?)` and `@optionBagName(target: Operation, name: string, scope?)`.
-
-- **Trade-offs**: Gives compile-time enforcement that `name` only targets `Operation`, and mirrors the older `@convenientAPI` + `@clientName` split. However, it fragments closely related configuration across two decorators, requires two separate declarations to enable and name an options bag for Java or C#, and is less extensible than an options object. It remains a clean fallback if reviewers strongly prefer compile-time target restriction over a single unified options model.
-
-### 3. Overloading `@clientName` with a target kind option
-
-Extending `@clientName` (for example, `@@clientName(MyOperation, "MyOperationOptions", #{ target: "optionBag", scope: "go" })`).
-
-- **Why rejected**: `@clientName` only renames and cannot express enabling/disabling options bags on namespaces/interfaces or marking an `@override` parameter as an explicit options bag. It also breaks `@clientName`'s 1-to-1 target mapping and conflicts with `clientNameKey` when both an operation and its options bag are renamed in the same scope.
-
-### 4. Synthesizing an `SdkModelType` for implicit options bags
-
-Having TCGC wrap operation parameters into a synthetic `SdkModelType` for implicit `@optionBag` and rewrite `SdkServiceMethod.parameters` and `methodParameterSegments`.
-
-- **Why rejected**:
-  - Emitters disagree on which parameters belong in an implicit options bag (for example, Go includes only optional parameters plus transport/SSE fields, while required parameters remain positional).
-  - Replacing `SdkServiceMethod.parameters` breaks Go (creates a `paramGroup` alongside `optionalParamsGroup`) and TypeScript (nests the synthetic model inside `<Method>OptionalParams` instead of renaming it).
-  - Operations with zero optional parameters still synthesize options bags in Go, TypeScript, and Rust and need renaming even with no parameters to wrap.
-  - Injecting synthetic wrappers into `SdkPackage.models` pollutes wire-serialization model generation.
-
-### 5. Removing explicit `@optionBag` models from `SdkPackage.models` or adding a `UsageFlags` bit
-
-Excluding an explicit `@optionBag` override model from `SdkPackage.models` or adding a new `UsageFlags.OptionBag` flag.
-
-- **Why rejected for v1**: Keeping the explicit options bag model in `SdkPackage.models` preserves backwards compatibility for emitters that already handle `@override` grouped models, naturally supports sharing one options bag model across multiple operations, and avoids changing every emitter's `UsageFlags` checks. Emitters that adopt `optionBag` already receive the exact `SdkMethodParameter` and its `SdkModelType` via `method.optionBag.parameter`.
-
-### 6. Having TCGC synthesize a default `optionBag.name` string (`isGeneratedName: true`)
-
-Computing a default name like `${client.name}${method.name}Options` in TCGC whenever `name` is omitted for an implicit options bag.
-
-- **Why rejected**: Emitters have incompatible default naming conventions: TypeScript uses `*OptionalParams`, Go drops the client prefix under `single-client` and adds `Begin` for LROs, and Java/C# typically omit the client prefix (`<Method>Options`). Leaving `name` as `undefined` when unspecified cleanly delegates default naming to each emitter.
-
-## Implementation plan
-
-1. **TCGC (`@azure-tools/typespec-client-generator-core`)**:
-   - Declare `OptionBagOptions` (extending `DecoratorOptions`) and `@optionBag` (targeting `Operation | Interface | Namespace | ModelProperty`) in `lib/decorators.tsp` and regenerate `generated-defs/`.
-   - Implement `$optionBag` and `getOptionBag` in `src/decorators.ts` using `setScopedDecoratorData` / `getScopedDecoratorData` and `resolveScopeFromOptions` (supporting `valueof` options objects), and export `$optionBag` in `src/tsp-index.ts`.
-   - Add `SdkOptionBag` (with `enabled?`, `name?`, `isExactName`, and `parameter?`) and `SdkServiceMethodBase.optionBag` in `src/interfaces.ts`, and populate `optionBag` inside `getSdkBasicServiceMethod` in `src/methods.ts`.
-   - Register `invalid-option-bag` in `src/lib.ts` with diagnostic documentation under `src/diagnostics/invalid-option-bag.md`, extend `validateClientNames` in `src/validations/types.ts` for explicit `optionBag.name` collisions, and exempt `@optionBag` parameter models in `src/rules/csharp-model-suffix.ts`.
-   - Add unit tests covering implicit scope precedence, hierarchy inheritance (`Operation` > `Interface` > `Namespace`), `exact()`, explicit `@optionBag` parameters in `@override` (including shared models, `@clientName`, mixed parameters, and required vs. optional bags), LRO/paging methods, and all diagnostics.
-   - Update `website/src/content/docs/docs/libraries/typespec-client-generator-core/guideline.md`, `04method.mdx`, and `09renaming.mdx`.
-2. **Emitter adoption**:
-   - Adopt both implicit `sdkMethod.optionBag.name` and explicit `sdkMethod.optionBag.parameter` in `packages/typespec-go` and `packages/typespec-ts` in this repository.
-   - Coordinate adoption in `typespec-rust`, `typespec-java`, and `typespec-csharp` emitters.
-
-## Open questions for design review
-
-1. **Single decorator vs. split decorators**: Confirm whether `@optionBag(target, options?, scope?)` is preferred over separate `@optionBag` and `@optionBagName` decorators.
-2. **Allowing `@optionBag` on non-override operation parameters**: Should `@optionBag` on a `ModelProperty` remain restricted to `@override` operation parameters (matching `client.tsp` customization patterns), or also be permitted directly on service operation parameters whose model properties are all HTTP metadata (`@query`/`@header`/`@path`)?
-3. **Parameter membership in opt-in languages (Java, C#) for implicit `@optionBag`**: When `enabled: true` is set on a spread operation in Java or C# without an explicit `@override` parameter, should the synthesized options bag contain only optional parameters (matching Go, TypeScript, and Rust) or all spread parameters (including required ones), or should a future `OptionBagOptions` field control this?
-4. **Dedicated `UsageFlags` bit for explicit `@optionBag` models**: Confirm whether `method.optionBag.parameter` alone is sufficient for emitters to identify explicit options bag models, or whether emitters also want a `UsageFlags` bit (or `SdkPackage.models` filtering) when a model is used exclusively as an `@optionBag` parameter.
-5. **Client-level options renaming**: Should renaming client initialization options (`SdkClientInitializationType.name`, such as `<Client>Options` or `<Client>OptionalParams`) without adding parameters be handled separately (for example, via a `name?: string` field on `ClientInitializationOptions` in `@clientInitialization`)?
-6. **LRO and paging secondary options types**: Confirm that `optionBag.name` on an LRO or paging operation names the primary method options type (such as `ClientBeginCreateOptions` or `ClientListOptions`), and whether any emitter requires customizing additional secondary options types per operation.
